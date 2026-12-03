@@ -1,12 +1,15 @@
 """A freight terminal using the original booking service and physical work ledgers."""
 
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime, timedelta
+from fractions import Fraction
+from itertools import product
 import json
+from typing import NamedTuple
 
 from . import handover
-from .cargo import CargoLedger, Freight, Visit, text
+from .cargo import Cargo, CargoLedger, Freight, Visit, text
 from .fleet import Fleet
 from .lifting import LiftLedger
 from .models import Status, Window, utc
@@ -24,6 +27,14 @@ def _json(value):
     raise TypeError(f'unsupported input value: {type(value).__name__}')
 
 
+class _Load(NamedTuple):
+    """One physical load entry: an identified cargo or an unidentified pallet."""
+
+    key: str
+    cargo: Cargo | None = None
+    pallet: object | None = None
+
+
 class Terminal(Facility):
     """One shared in-process facility; original Facility methods stay available.
 
@@ -36,8 +47,11 @@ class Terminal(Facility):
         'open_visit', 'scan', 'shortage', 'retain', 'inspect_cargo', 'close_zone',
         'reopen_zone', 'inspect_mobile', 'start_unload', 'pause_unload',
         'reassign_unload', 'redirect_unload', 'finish_unload', 'return_unload',
-        'relocate', 'acknowledge', 'sign_handover', 'reopen_handover', 'clear_bay', 'depart',
+        'relocate', 'acknowledge', 'sign_handover', 'reopen_handover', 'clear_bay',
+        'depart', 'tally_group', 'identify_group',
     })
+
+    _ISSUES = ('support_lift_off', 'front_support_overload', 'rear_support_overload')
 
     def __init__(self, docks, zones, units, operators):
         super().__init__(docks)
@@ -93,15 +107,99 @@ class Terminal(Facility):
         if not decision.ready:
             raise Rejected(*decision.issues)
 
-    def _check_supports(self, visit, cargo):
-        result = visit.profile.reactions(cargo)
+    def _vehicle_loads(self, visit):
+        """Physical entries currently on the deck, by their present whereabouts."""
+        loads = [_Load(row.cargo.id, cargo=row.cargo)
+                 for row in self._freight(visit) if row.state in ('on_vehicle', 'retained')]
+        loads += [_Load(pallet.id, pallet=pallet)
+                  for pallet in self._cargo.pallets.values()
+                  if pallet.visit_id == visit.id and pallet.state == 'on_vehicle']
+        return loads
+
+    def _scenarios(self, loads):
+        """One cargo list per still possible correspondence of the tally groups."""
+        cargos = [load.cargo for load in loads if load.cargo is not None]
+        pallets = [load.pallet for load in loads if load.pallet is not None]
+        grouped = {}
+        for pallet in pallets:
+            grouped.setdefault(pallet.group_id, []).append(pallet)
+        choices = []
+        for group_id in sorted(grouped):
+            matchings = self._cargo.groups[group_id].matchings()
+            members = grouped[group_id]
+            choices.append([{pallet.id: self._cargo.freight[matching[pallet.id]].cargo.mass_kg
+                             for pallet in members}
+                            for matching in matchings])
+        scenarios = []
+        for combination in product(*choices) if choices else [()]:
+            masses = {}
+            for choice in combination:
+                masses.update(choice)
+            scenarios.append(cargos + [Cargo(pallet.id, masses[pallet.id], pallet.position_mm)
+                                       for pallet in pallets])
+        return scenarios
+
+    def _envelope(self, visit, loads):
+        """Worst-case support reactions over every remaining correspondence."""
+        fronts, rears, masses, issues = [], [], set(), set()
+        for scenario in self._scenarios(loads):
+            result = visit.profile.reactions(scenario)
+            fronts.append(Fraction(result['front_kg']))
+            rears.append(Fraction(result['rear_kg']))
+            masses.add(result['mass_kg'])
+            issues.update(result['issues'])
+        return dict(front_kg=str(max(fronts)), rear_kg=str(max(rears)),
+                    mass_kg=max(masses),
+                    issues=[issue for issue in self._ISSUES if issue in issues])
+
+    def _check_supports(self, visit, loads):
+        result = self._envelope(visit, loads)
         if result['issues']:
             raise Rejected(*result['issues'])
         return result
 
-    def _on_vehicle(self, visit):
-        return [row.cargo for row in self._freight(visit)
-                if row.state in ('on_vehicle', 'retained')]
+    def _physical_item(self, visit, item_id):
+        """Resolve a manifest or temporary ID to (pallet, freight, group)."""
+        pallet = self._cargo.pallets.get(item_id)
+        if pallet is not None:
+            if pallet.visit_id != visit.id:
+                raise ValueError('cargo belongs to another vehicle visit')
+            if pallet.manifest is not None:
+                return None, self._cargo.item(visit.id, pallet.manifest), None
+            return pallet, None, self._cargo.groups[pallet.group_id]
+        return None, self._cargo.item(visit.id, item_id), None
+
+    def _pallet_max_mass(self, group, temp):
+        return max(self._cargo.freight[matching[temp]].cargo.mass_kg
+                   for matching in group.matchings())
+
+    def _assignments(self, group):
+        return [{temp: self._cargo.freight[manifest].cargo.mass_kg
+                 for temp, manifest in matching.items()}
+                for matching in group.matchings()]
+
+    def _group_snapshot(self, group):
+        return dict(group=group.snapshot(),
+                    pallets=[self._cargo.pallets[temp].snapshot()
+                             for temp in sorted(group.candidates)])
+
+    def _visit_groups(self, visit):
+        return [group for group in sorted(self._cargo.groups.values(),
+                                          key=lambda group: group.id)
+                if group.visit_id == visit.id]
+
+    def _resolve_pallet(self, group, temp, evidence):
+        """Fix an identified pallet's manifest line to its physical whereabouts."""
+        pallet = self._cargo.pallets[temp]
+        freight = self._cargo.freight[group.resolved()[temp]]
+        cargo = replace(freight.cargo, position_mm=pallet.position_mm)
+        freight.cargo = cargo
+        freight.state = pallet.state
+        freight.location = pallet.location
+        freight.scan_evidence = evidence
+        pallet.manifest = cargo.id
+        pallet.state = 'retired'
+        self._floor.resolve_pallet(group.id, temp, cargo)
 
     def _do_open_visit(self, reservation_id, visit_id, vehicle_id, driver_id,
                        expected_seal, observed_seal, profile, cargo, at):
@@ -155,6 +253,23 @@ class Terminal(Facility):
         self._at(visit_id, at)
         return self._cargo.inspect(visit_id, item_id, passed, observation)
 
+    def _do_tally_group(self, visit_id, group_id, witness, pallets, at):
+        visit, at = self._at(visit_id, at)
+        group = self._cargo.receive_group(visit_id, group_id, witness, pallets, at)
+        self._floor.set_group(group_id, self._assignments(group))
+        return self._group_snapshot(group)
+
+    def _do_identify_group(self, visit_id, group_id, restrictions, evidence, at):
+        visit, at = self._at(visit_id, at)
+        if group_id not in self._cargo.groups:
+            raise ValueError('unknown tally group')
+        before = set(self._cargo.groups[group_id].resolved())
+        group = self._cargo.narrow_group(visit_id, group_id, restrictions, evidence, at)
+        self._floor.set_group(group_id, self._assignments(group))
+        for temp in sorted(set(group.resolved()) - before):
+            self._resolve_pallet(group, temp, evidence)
+        return self._group_snapshot(group)
+
     def _do_close_zone(self, zone_id, reason):
         self._floor.close_zone(zone_id, reason)
         return self.zone_status(zone_id)
@@ -171,20 +286,29 @@ class Terminal(Facility):
                          unit_id, operator_id, at):
         visit, at = self._at(visit_id, at)
         self._ready_at(visit, at)
-        freight = self._cargo.item(visit_id, item_id)
+        pallet, freight, group = self._physical_item(visit, item_id)
         if any(row.state == 'declared' for row in self._freight(visit)):
             raise Rejected('count_entire_manifest_before_lifting')
-        if freight.state != 'on_vehicle':
+        holder = pallet if pallet is not None else freight
+        if holder.state != 'on_vehicle':
             raise Rejected('cargo_is_not_available_on_vehicle')
         if any(move.state in ('lifting', 'paused') for move in self._movements(visit)):
             raise Rejected('another_lift_is_unresolved_on_this_vehicle')
-        current = self._on_vehicle(visit)
+        current = self._vehicle_loads(visit)
         self._check_supports(visit, current)
-        after = self._check_supports(visit, [item for item in current if item.id != item_id])
-        self._floor.claim(movement_id, destination, freight.cargo)
-        self._fleet.acquire(movement_id, unit_id, operator_id, freight.cargo.mass_kg, at)
+        lifted_key = pallet.id if pallet is not None else freight.cargo.id
+        after = self._check_supports(
+            visit, [load for load in current if load.key != lifted_key])
+        if pallet is None:
+            cargo, mass, group_id, temp = freight.cargo, freight.cargo.mass_kg, None, None
+        else:
+            mass = self._pallet_max_mass(group, pallet.id)
+            cargo = Cargo(pallet.id, mass, pallet.position_mm)
+            group_id, temp = group.id, pallet.id
+        self._floor.claim(movement_id, destination, cargo, group=group_id, pallet=temp)
+        self._fleet.acquire(movement_id, unit_id, operator_id, mass, at)
         move = self._lifts.start(movement_id, visit_id, item_id, destination, at)
-        freight.state, freight.location = 'in_motion', f'movement:{movement_id}'
+        holder.state, holder.location = 'in_motion', f'movement:{movement_id}'
         return dict(movement=move.snapshot(), remaining_vehicle=after)
 
     def _movement(self, movement_id, at):
@@ -192,53 +316,71 @@ class Terminal(Facility):
         visit, at = self._at(move.visit_id, at)
         if move.state not in ('lifting', 'paused'):
             raise Rejected('movement_is_already_resolved')
-        freight = self._cargo.item(visit.id, move.item_id)
-        return move, visit, freight, at
+        pallet, freight, group = self._physical_item(visit, move.item_id)
+        return move, visit, pallet, freight, group, at
+
+    def _item_mass(self, pallet, freight, group):
+        if pallet is None:
+            return freight.cargo.mass_kg
+        return self._pallet_max_mass(group, pallet.id)
 
     def _do_pause_unload(self, movement_id, reason, at):
-        move, visit, freight, at = self._movement(movement_id, at)
+        move, visit, pallet, freight, group, at = self._movement(movement_id, at)
         return self._lifts.pause(movement_id, at, reason)
 
     def _do_reassign_unload(self, movement_id, unit_id, operator_id, evidence, at):
-        move, visit, freight, at = self._movement(movement_id, at)
+        move, visit, pallet, freight, group, at = self._movement(movement_id, at)
         if move.state != 'paused':
             raise Rejected('pause_movement_before_resource_reassignment')
-        self._fleet.reassign(movement_id, unit_id, operator_id, freight.cargo.mass_kg, at)
+        self._fleet.reassign(movement_id, unit_id, operator_id,
+                             self._item_mass(pallet, freight, group), at)
         move.events.append(dict(action='reassign', at=at, unit=unit_id,
                                 operator=operator_id, evidence=text(evidence)))
         return move.snapshot()
 
     def _do_redirect_unload(self, movement_id, destination, evidence, at):
-        move, visit, freight, at = self._movement(movement_id, at)
+        move, visit, pallet, freight, group, at = self._movement(movement_id, at)
         if move.state != 'paused':
             raise Rejected('pause_movement_before_destination_change')
         self._floor.release_claim(movement_id)
-        self._floor.claim(movement_id, destination, freight.cargo)
+        if pallet is None:
+            self._floor.claim(movement_id, destination, freight.cargo)
+        else:
+            mass = self._pallet_max_mass(group, pallet.id)
+            self._floor.claim(movement_id, destination,
+                              Cargo(pallet.id, mass, pallet.position_mm),
+                              group=group.id, pallet=pallet.id)
         move.destination = destination
         move.events.append(dict(action='redirect', at=at, destination=destination,
                                 evidence=text(evidence)))
         return move.snapshot()
 
     def _do_finish_unload(self, movement_id, evidence, at):
-        move, visit, freight, at = self._movement(movement_id, at)
+        move, visit, pallet, freight, group, at = self._movement(movement_id, at)
         self._ready_at(visit, at)
-        self._fleet.check_movement(movement_id, freight.cargo.mass_kg, at)
+        self._fleet.check_movement(movement_id, self._item_mass(pallet, freight, group), at)
         zone = self._floor.land(movement_id)
-        freight.state, freight.location = 'on_floor', f'zone:{zone}'
+        holder = pallet if pallet is not None else freight
+        holder.state, holder.location = 'on_floor', f'zone:{zone}'
         self._lifts.close(movement_id, at, 'landed', evidence)
         self._fleet.release(movement_id)
-        return freight.snapshot()
+        return holder.snapshot()
 
     def _do_return_unload(self, movement_id, evidence, at):
-        move, visit, freight, at = self._movement(movement_id, at)
+        move, visit, pallet, freight, group, at = self._movement(movement_id, at)
         self._ready_at(visit, at)
-        self._fleet.check_movement(movement_id, freight.cargo.mass_kg, at)
-        self._check_supports(visit, self._on_vehicle(visit) + [freight.cargo])
+        self._fleet.check_movement(movement_id, self._item_mass(pallet, freight, group), at)
+        if pallet is None:
+            load = _Load(freight.cargo.id, cargo=freight.cargo)
+        else:
+            load = _Load(pallet.id, pallet=pallet)
+        self._check_supports(visit, self._vehicle_loads(visit) + [load])
         self._floor.release_claim(movement_id)
-        freight.state, freight.location = 'on_vehicle', 'vehicle'
+        holder = pallet if pallet is not None else freight
+        holder.state, holder.location = 'on_vehicle', 'vehicle'
         self._lifts.close(movement_id, at, 'returned_to_vehicle', evidence)
         self._fleet.release(movement_id)
-        return freight.snapshot()
+        return holder.snapshot()
 
     def _do_relocate(self, visit_id, item_id, destination, evidence, at):
         self._at(visit_id, at)
@@ -276,7 +418,7 @@ class Terminal(Facility):
         visit, at = self._at(visit_id, at, working=False)
         if visit.state != 'signed' or visit.bay_clear is None:
             raise Rejected('departure_requires_handover_and_bay_clearance')
-        self._check_supports(visit, self._on_vehicle(visit))
+        self._check_supports(visit, self._vehicle_loads(visit))
         booking = super().complete(visit.reservation_id, at)
         visit.state = 'departed'
         return dict(visit_id=visit.id, vehicle=visit.vehicle_id, departed_at=at,
@@ -295,7 +437,9 @@ class Terminal(Facility):
             return deepcopy(dict(visit=asdict(visit),
                                   cargo=[row.snapshot() for row in self._freight(visit)],
                                   movements=[move.snapshot() for move in self._movements(visit)],
-                                  vehicle=visit.profile.reactions(self._on_vehicle(visit))))
+                                  groups=[self._group_snapshot(group)
+                                          for group in self._visit_groups(visit)],
+                                  vehicle=self._envelope(visit, self._vehicle_loads(visit))))
 
     def zone_status(self, zone_id):
         with self._lock:

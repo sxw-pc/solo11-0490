@@ -36,6 +36,11 @@ The freight service has separate business ledgers:
 * `cargo.py` separates a declared manifest, a number physically scanned on a
   vehicle, an acknowledged shortage, retained freight, landed freight and quality
   acceptance. A shortage cannot erase freight already physically observed.
+* `tally.py` counts physically present pallets under temporary numbers while
+  their label identity is open. The group is accepted only while its manifest
+  lines and pallets still match one-to-one; later evidence can only narrow the
+  remaining correspondences and is rejected as a whole if the match breaks,
+  including for pallets already landed.
 * `storage.py` counts destination claims, landed uninspected freight and
   quarantined freight against mass and pallet capacity. A closed zone cannot
   receive another pallet. Flammable and oxidizing freight cannot share a zone,
@@ -72,6 +77,8 @@ are detached snapshots and cannot mutate terminal state.
 |---|---|
 | `open_visit` | `reservation_id, visit_id, vehicle_id, driver_id, expected_seal, observed_seal, profile, cargo, at` |
 | `scan` | `visit_id, item_id, evidence, at` |
+| `tally_group` | `visit_id, group_id, witness, pallets, at` |
+| `identify_group` | `visit_id, group_id, restrictions, evidence, at` |
 | `shortage` | `visit_id, item_id, evidence, at` |
 | `retain` | `visit_id, item_id, reason, at` |
 | `inspect_cargo` | `visit_id, item_id, passed, observation, at` |
@@ -97,6 +104,25 @@ vehicle load. A pause does not erase that movement or free its destination.
 Landing requires current dock and mobile-unit checks. Recovery can change a
 paused move's physical handlers or destination, or put the same numbered pallet
 back at its marked vehicle position. Those actions leave an event history.
+
+When labels are unreadable, `tally_group` counts the physical pallets under
+temporary numbers before their identity is known: each entry carries its
+observed deck position, the manifest lines it may still be (general
+single-pallet cargo only, one unresolved group per vehicle) and a receiving
+witness who is not the driver. Tallied lines count as physically observed, so
+they cannot be scanned again or declared short. Vehicle reactions are then
+evaluated over every remaining correspondence rather than one guessed mass —
+two pallets that must be A and B together never weigh more than A+B — while
+lifting equipment must cover the lifted pallet's greatest possible mass, and
+`start_unload` accepts the temporary numbers directly. A zone commits the
+worst-case joint mass of a group's pallets under the remaining
+correspondences and reports that committed figure separately from the
+confirmed mass; a refusal says whether capacity truly ran out or only waits
+on identification. `identify_group` records later evidence and never redoes a
+lift or a landing; once a pallet's identity settles, its manifest line takes
+over its physical whereabouts at the registered position. Named acceptance,
+retention and handover signing wait for that point, while pause, redirection
+and safe return keep working under the remaining correspondences.
 
 `relocate` records a completed, witnessed move between floor zones. It does not
 schedule a mobile handling resource. Quality acceptance/hold survives relocation.
