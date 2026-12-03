@@ -36,7 +36,8 @@ class Terminal(Facility):
         'open_visit', 'scan', 'shortage', 'retain', 'inspect_cargo', 'close_zone',
         'reopen_zone', 'inspect_mobile', 'start_unload', 'pause_unload',
         'reassign_unload', 'redirect_unload', 'finish_unload', 'return_unload',
-        'relocate', 'acknowledge', 'sign_handover', 'reopen_handover', 'clear_bay', 'depart',
+        'relocate', 'relocate_handover', 'acknowledge', 'sign_handover',
+        'reopen_handover', 'clear_bay', 'depart', 'early_depart', 'early_release',
     })
 
     def __init__(self, docks, zones, units, operators):
@@ -152,8 +153,10 @@ class Terminal(Facility):
         return self._cargo.retain(visit_id, item_id, reason)
 
     def _do_inspect_cargo(self, visit_id, item_id, passed, observation, at):
-        self._at(visit_id, at)
-        return self._cargo.inspect(visit_id, item_id, passed, observation)
+        visit, at = self._at(visit_id, at, working=False)
+        if visit.state not in ('working', 'early_departed'):
+            raise ValueError('visit is not open for cargo operations')
+        return self._cargo.inspect(visit, item_id, passed, observation)
 
     def _do_close_zone(self, zone_id, reason):
         self._floor.close_zone(zone_id, reason)
@@ -241,7 +244,11 @@ class Terminal(Facility):
         return freight.snapshot()
 
     def _do_relocate(self, visit_id, item_id, destination, evidence, at):
-        self._at(visit_id, at)
+        visit, at = self._at(visit_id, at, working=False)
+        if visit.state == 'early_departed':
+            raise Rejected('pending_handover_move_uses_relocate_handover')
+        if visit.state != 'working':
+            raise ValueError('visit is not open for cargo operations')
         freight = self._cargo.item(visit_id, item_id)
         if freight.state not in ('on_floor', 'accepted', 'quarantined'):
             raise Rejected('relocation_requires_landed_cargo')
@@ -250,12 +257,55 @@ class Terminal(Facility):
         freight.observations.append(dict(relocated_to=destination, evidence=text(evidence), at=utc(at)))
         return freight.snapshot()
 
+    def _do_relocate_handover(self, visit_id, item_id, destination, witness, evidence, at):
+        """Witnessed whole-pallet move of cargo still awaiting the early-release sign.
+
+        The move is checked against the same Floor occupancy rules as every other
+        relocation and is appended to the departure record as a custody chain link
+        (cargo id, origin, destination, station witness). The original departure
+        destinations stay frozen in ``early_release['cargo']``.
+        """
+        visit, at = self._at(visit_id, at, working=False)
+        if visit.state != 'early_departed' or visit.early_release is None:
+            raise Rejected('handover_relocation_requires_pending_early_release')
+        witness = text(witness, 'custody witness')
+        evidence = text(evidence, 'relocation evidence')
+        if witness == visit.driver_id:
+            raise Rejected('handover_relocation_requires_station_witness')
+        destination = text(destination, 'destination zone')
+        freight = self._cargo.item(visit_id, item_id)
+        if freight.state not in ('on_floor', 'accepted', 'quarantined'):
+            raise Rejected('relocation_requires_landed_cargo')
+        try:
+            origin = self._floor.placements[item_id]['zone']
+        except KeyError:
+            raise Rejected('relocation_requires_landed_cargo')
+        if destination == origin:
+            raise Rejected('relocation_requires_different_zone')
+        # Existing zone rules verify the real occupancy: open zone, hazard mix,
+        # mass and pallet-space capacity. A failure raises before any ledger write
+        # and the perform() rollback leaves the chain untouched.
+        self._floor.relocate(item_id, destination)
+        freight.location = f'zone:{destination}'
+        link = dict(cargo_id=item_id, from_zone=origin, to_zone=destination,
+                    witness=witness, evidence=evidence, at=at)
+        visit.early_release['relocations'].append(link)
+        freight.observations.append(dict(relocated_to=destination, evidence=evidence,
+                                          witness=witness, at=at, chained='early_release'))
+        return dict(relocation=deepcopy(link), cargo=freight.snapshot(),
+                    origin_zone=origin, destination_zone=destination,
+                    destination_status=self.zone_status(destination))
+
     def _do_acknowledge(self, visit_id, difference, driver_id, receiver_id, explanation, at):
-        visit, at = self._at(visit_id, at)
+        visit, at = self._at(visit_id, at, working=False)
+        if visit.state not in ('working', 'early_departed'):
+            raise ValueError('visit is not open for cargo operations')
         return handover.acknowledge(visit, difference, driver_id, receiver_id, explanation)
 
     def _do_sign_handover(self, visit_id, driver_id, receiver_id, at):
-        visit, at = self._at(visit_id, at)
+        visit, at = self._at(visit_id, at, working=False)
+        if visit.state not in ('working', 'early_departed'):
+            raise ValueError('visit is not awaiting handover')
         return handover.sign(visit, self._freight(visit), self._movements(visit),
                              driver_id, receiver_id, at)
 
@@ -274,6 +324,8 @@ class Terminal(Facility):
 
     def _do_depart(self, visit_id, at):
         visit, at = self._at(visit_id, at, working=False)
+        if visit.early_release is not None:
+            raise Rejected('visit_already_released_early')
         if visit.state != 'signed' or visit.bay_clear is None:
             raise Rejected('departure_requires_handover_and_bay_clearance')
         self._check_supports(visit, self._on_vehicle(visit))
@@ -281,6 +333,73 @@ class Terminal(Facility):
         visit.state = 'departed'
         return dict(visit_id=visit.id, vehicle=visit.vehicle_id, departed_at=at,
                     reservation=asdict(booking), receipt=deepcopy(visit.handovers[-1]))
+
+    def _early_departure_ready(self, visit):
+        """Every manifest line must have a physical landing or a shortage record.
+
+        A scanned pallet still on the vehicle (including retained freight), an
+        uncounted declared line, or any unresolved lift (lifting/paused) blocks
+        the witnessed early release, regardless of the officer's clearance claim.
+        """
+        if any(move.state in ('lifting', 'paused') for move in self._movements(visit)):
+            raise Rejected('early_release_unresolved_lift')
+        rows = self._freight(visit)
+        for row in rows:
+            if row.state == 'declared':
+                raise Rejected('early_release_manifest_item_uncounted')
+            if row.state in ('on_vehicle', 'retained', 'in_motion'):
+                raise Rejected('early_release_vehicle_not_empty')
+            if row.state not in ('on_floor', 'accepted', 'quarantined', 'shortage'):
+                raise Rejected('early_release_cargo_disposition_unresolved')
+
+    def _do_early_depart(self, visit_id, witness, evidence, at):
+        """Release an already-empty vehicle under a duty-officer witness.
+
+        The reservation goes through the same Facility completion as the normal
+        depart path, so the dock occupancy and the recorded completion time are
+        released for the next appointment's arrival checks. The handover and both
+        signatures stay pending; landed cargo remains under yard custody and is
+        hidden from ``available_cargo`` until the receipt is signed.
+        """
+        visit, at = self._at(visit_id, at, working=False)
+        if visit.state != 'working' or visit.early_release is not None:
+            raise Rejected('early_release_requires_open_visit')
+        witness = text(witness, 'terminal witness')
+        evidence = text(evidence, 'clearance evidence')
+        if witness == visit.driver_id:
+            raise Rejected('early_release_requires_terminal_witness')
+        self._early_departure_ready(visit)
+        # Evidence captured at the actual departure instant: station witness other
+        # than the driver, actual time, and one physical destination per manifest
+        # line. This snapshot is never rewritten by later relocations or signing.
+        cargo_destinations = {
+            row.cargo.id: dict(state=row.state, location=row.location)
+            for row in self._freight(visit)
+        }
+        release = dict(
+            kind='witnessed_early_departure',
+            visit_id=visit.id,
+            vehicle_id=visit.vehicle_id,
+            driver_id=visit.driver_id,
+            witness=witness,
+            evidence=evidence,
+            departed_at=at,
+            cargo=cargo_destinations,
+            relocations=[],
+        )
+        visit.early_release = release
+        # The officer's clearance is the bay-clearance evidence for this release;
+        # it also keeps the signed-after-departure handover from being reopened.
+        visit.bay_clear = dict(witness=witness, evidence=evidence, at=at,
+                               via='early_depart')
+        visit.state = 'early_departed'
+        booking = super().complete(visit.reservation_id, at)
+        return dict(visit_id=visit.id, vehicle=visit.vehicle_id, departed_at=at,
+                    witness=witness, pending_sign=True,
+                    reservation=asdict(booking), release=deepcopy(release))
+
+    # Descriptive alias for callers that name the business step "early release".
+    _do_early_release = _do_early_depart
 
     def complete(self, reservation_id, at):
         with self._lock:
@@ -309,8 +428,11 @@ class Terminal(Facility):
         with self._lock:
             if zone_id is not None:
                 self._floor.zones[zone_id]
+            pending_sign = {visit.id for visit in self._cargo.visits.values()
+                            if visit.state == 'early_departed'}
             return [row.snapshot() for row in self._cargo.freight.values()
                     if row.state == 'accepted'
+                    and row.visit_id not in pending_sign
                     and row.cargo.id in self._floor.placements
                     and (zone := self._floor.placements[row.cargo.id]['zone']) not in self._floor.closed
                     and (zone_id is None or zone_id == zone)]

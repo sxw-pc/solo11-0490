@@ -62,6 +62,11 @@ class Visit:
     handovers: list = field(default_factory=list)
     bay_clear: dict | None = None
     last_action: object = None
+    # Witnessed early departure evidence. Present only when the vehicle left before
+    # the handover was signed. Its `cargo` mapping freezes the per-item destinations
+    # seen at actual departure; `relocations` is the append-only witnessed custody
+    # chain (cargo id, origin, destination, witness) recorded after that departure.
+    early_release: dict | None = None
 
 
 class CargoLedger:
@@ -101,9 +106,8 @@ class CargoLedger:
             kind='shortage', item=item_id, evidence=text(evidence), acknowledgement=None)
         return freight.snapshot()
 
-    def inspect(self, visit_id, item_id, passed, observation):
-        visit = self.visit(visit_id)
-        freight = self.item(visit_id, item_id)
+    def inspect(self, visit, item_id, passed, observation):
+        freight = self.item(visit.id, item_id)
         if freight.state not in ('on_floor', 'quarantined', 'accepted'):
             raise ValueError('cargo inspection requires landed physical custody')
         if type(passed) is not bool:
