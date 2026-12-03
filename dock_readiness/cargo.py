@@ -42,9 +42,17 @@ class Freight:
     scan_evidence: str | None = None
     condition: str | None = None
     observations: list = field(default_factory=list)
+    bound_position_mm: int | None = None
+
+    @property
+    def effective_position_mm(self):
+        """The deck coordinate the vehicle reactions must use."""
+        return self.cargo.position_mm if self.bound_position_mm is None else self.bound_position_mm
 
     def snapshot(self):
-        return asdict(self)
+        result = asdict(self)
+        result['effective_position_mm'] = self.effective_position_mm
+        return result
 
 
 @dataclass
@@ -125,3 +133,44 @@ class CargoLedger:
         visit.discrepancies[f'retained:{item_id}'] = dict(
             kind='retained', item=item_id, evidence=text(reason), acknowledgement=None)
         return freight.snapshot()
+
+    def lift_to_transfer(self, visit_id, item_id, transfer_id, target_position_mm):
+        """Take a numbered pallet off its vehicle without a floor destination."""
+        self.visit(visit_id)
+        freight = self.item(visit_id, item_id)
+        if freight.state != 'on_vehicle':
+            raise ValueError('only freight physically on this vehicle can be transferred')
+        freight.state = 'in_transfer'
+        freight.location = f'transfer:{transfer_id}'
+        freight.bound_position_mm = target_position_mm
+        return freight
+
+    def land_transfer(self, transfer, target_visit_id):
+        """Book the pallet on the receiving deck at its confirmed position."""
+        target = self.visit(target_visit_id)
+        source = self.visits[transfer.source_visit_id]
+        freight = self.item(transfer.source_visit_id, transfer.item_id)
+        if freight.state != 'in_transfer':
+            raise ValueError('only freight in an open transfer can be landed')
+        freight.visit_id = target_visit_id
+        freight.state = 'on_vehicle'
+        freight.location = 'vehicle'
+        freight.bound_position_mm = transfer.position_mm
+        freight.observations.append(dict(
+            transferred_from=transfer.source_visit_id, transfer=transfer.id,
+            landing_position_mm=transfer.position_mm, at=transfer.completed_at))
+        if freight.cargo.id not in target.cargo_ids:
+            target.cargo_ids = target.cargo_ids + (freight.cargo.id,)
+        source.cargo_ids = tuple(key for key in source.cargo_ids
+                                 if key != freight.cargo.id)
+        return freight
+
+    def return_transfer(self, transfer):
+        """Put the pallet back at its marked position on the source vehicle."""
+        freight = self.item(transfer.source_visit_id, transfer.item_id)
+        if freight.state != 'in_transfer':
+            raise ValueError('only freight in an open transfer can be returned')
+        freight.state = 'on_vehicle'
+        freight.location = 'vehicle'
+        freight.bound_position_mm = None
+        return freight

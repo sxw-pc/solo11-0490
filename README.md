@@ -88,6 +88,9 @@ are detached snapshots and cannot mutate terminal state.
 | `reopen_handover` | `visit_id, reason, at` |
 | `clear_bay` | `visit_id, witness, evidence, at` |
 | `depart` | `visit_id, at` |
+| `start_transfer` | `source_visit_id, target_visit_id, item_id, movement_id, position_mm, source_driver_id, target_driver_id, source_vehicle_id, target_vehicle_id, unit_id, operator_id, at` |
+| `finish_transfer` | `movement_id, driver_id, witness_id, evidence, at` |
+| `return_transfer` | `movement_id, witness_id, evidence, at` |
 
 Before the first lift every manifest line must be physically scanned or recorded
 as a shortage. An unseen declared pallet cannot act as a counterweight. One
@@ -105,11 +108,56 @@ the bay has been cleared it cannot be reopened through the cargo service. The
 driver cannot be their own receiving or bay-clearance witness. These are recorded
 business identities, not a network authentication system.
 
+### Direct vehicle-to-vehicle transfer
+
+`start_transfer` moves one numbered pallet from the deck of a vehicle at one
+dock to the confirmed landing point on the deck of another arrived vehicle. The
+source driver, the receiving driver and the receiving vehicle are recorded on
+the transfer. The terminal chooses the *actual-load* protection policy: it does
+not freeze the receiving deck for the duration of the transfer. Every request
+that could change either deck is checked against the state it would leave
+behind, so unrelated unloads stay available while they remain compatible with
+the landing.
+
+Before the lift, both visits must be open, arrived, still occupying their docks
+and fully counted, and neither may have another lift unresolved. The source
+deck is checked with and without the pallet, and the receiving deck is checked
+with its current physical freight and with the pallet at the confirmed position.
+The landing point must lie on the receiving deck and the resulting gross mass
+must stay within the receiving reservation's mass limit. If the landing cannot
+be honoured (for example a receiving rear support limit of 3999 kg against the
+4000 kg landing), the pallet stays on the source vehicle and no transfer,
+destination claim or handling lease is recorded.
+
+Once accepted, the receiving visit query exposes the destination (receiving
+visit, vehicle and landing coordinate) while each vehicle's reaction query still
+uses only physically present freight. Any later `start_unload` on either vehicle
+is checked against the deck it would leave, so once the receiving deck would
+become unable to take the pallet the ordinary unload is refused even if the
+unload itself is safe on the current load. Unload completion does not need a
+separate re-check because the same guard already excludes the completing
+pallet. Both vehicles keep their handling resources until the transfer resolves,
+and neither may depart while it is open.
+
+`finish_transfer` requires the receiving driver plus a distinct witness. Only
+then is the pallet booked on the receiving visit at its new position and the
+handling pair released; a receiving lift still unresolved must be settled first. `return_transfer` puts the pallet back at
+its marked position on the source vehicle under a distinct witness, clears the
+destination promise and releases the handling pair without disturbing work
+already landed. The source can sign, clear and depart while the pallet is in
+transfer; its receipt names the receiving visit, vehicle and landing point. The
+receiving vehicle then unloads the pallet through the ordinary `start_unload`
+and landing entrance at its actual receiving position. The transfer request IDs
+replay their saved answers like every other freight write.
+
 `visit_status`, `zone_status`, `handling_status` and `available_cargo` expose the
 work result. Available cargo must be landed, accepted and in an open zone. Vehicle
 reaction queries use physically scanned/retained freight; the full-manifest guard
 is enforced before a lift. The freight action clock cannot move backwards within
 a visit. Rejected dock arrivals still use the original reservation retry rules.
+`transfers`, `transfer_status` and `landing_status` expose transfer history,
+one transfer and whether its confirmed landing point can still be honoured
+against the receiving deck as it stands.
 
 The service is intentionally in-process, like the original `Facility`; it does
 not promise recovery after the Python process is lost. Paused physical work and
