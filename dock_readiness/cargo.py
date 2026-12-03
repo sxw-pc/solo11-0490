@@ -42,9 +42,46 @@ class Freight:
     scan_evidence: str | None = None
     condition: str | None = None
     observations: list = field(default_factory=list)
+    # When this row is one of the numbered groups carved out of one original
+    # pallet through a partial receipt, this names the original pallet cargo ID.
+    parent_id: str | None = None
 
     def snapshot(self):
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class PartialGroup:
+    """One independently numbered group reported from a single original pallet."""
+    id: str
+    mass_kg: int
+    role: str          # 'accepted' (the good group) or 'quarantined' (isolated)
+    conclusion: str    # the receiving conclusion, same vocabulary as Freight.state
+    parent_id: str
+
+
+@dataclass
+class PartialReceipt:
+    """The witnessed on-site count that splits one landed pallet into two groups.
+
+    ``split`` is None while the groups still share the original bottom pallet;
+    once a witness confirms the physical re-palletizing it holds the split event
+    record. The handover receipt copies this record at signing time, so a later
+    split never rewrites the driver's departure credential.
+    """
+    parent_id: str
+    visit_id: str
+    evidence: str
+    reported_at: object
+    groups: tuple[PartialGroup, ...]
+    split: dict | None = None
+
+    def snapshot(self):
+        data = asdict(self)
+        # asdict preserves the tuple container; expose groups as plain lists
+        # so query snapshots compare equal to ordinary list literals.
+        data['groups'] = [dict(group) for group in data['groups']]
+        return data
 
 
 @dataclass
@@ -62,6 +99,8 @@ class Visit:
     handovers: list = field(default_factory=list)
     bay_clear: dict | None = None
     last_action: object = None
+    # Keyed by the original pallet cargo ID; one partial receipt per original pallet.
+    partials: dict[str, PartialReceipt] = field(default_factory=dict)
 
 
 class CargoLedger:

@@ -35,11 +35,23 @@ The freight service has separate business ledgers:
 
 * `cargo.py` separates a declared manifest, a number physically scanned on a
   vehicle, an acknowledged shortage, retained freight, landed freight and quality
-  acceptance. A shortage cannot erase freight already physically observed.
+  acceptance. A shortage cannot erase freight already physically observed. It
+  also records a **partial receipt** of one landed original pallet into two
+  independently numbered groups (one accepted, one quarantined) whose positive
+  integer masses sum to the original pallet mass and whose IDs are new
+  station-wide numbers; the original line then becomes `partial_received` and
+  cannot be re-inspected as a whole pallet. The isolated group registers a
+  `quality:<group-id>` difference that must be jointly acknowledged before sign.
 * `storage.py` counts destination claims, landed uninspected freight and
   quarantined freight against mass and pallet capacity. A closed zone cannot
   receive another pallet. Flammable and oxidizing freight cannot share a zone,
   even when that zone is licensed for both. Acceptance does not create space.
+  A witnessed **split** replaces the shared original-pallet placement with one
+  placement per group through the same capacity check as a lift, so spaces
+  committed to active claims cannot be used for splitting; until the split the
+  groups share the one original pallet space and the accepted group is not
+  allocatable. After the split both groups occupy spaces in the original zone,
+  total the same mass, and only the accepted group appears in `available_cargo`.
 * `fleet.py` uses physical mobile-unit identities across docks, operator skills,
   shift windows and the latest current equipment check. A suspended move keeps
   both its mobile unit and its operator occupied until the load is secured or
@@ -52,7 +64,11 @@ The freight service has separate business ledgers:
 * `handover.py` records the driver and a distinct receiving witness for seal,
   shortage, retained-freight and quality differences. An acknowledged damaged
   pallet may remain in terminal quarantine when its vehicle leaves; it cannot
-  become allocatable merely because the receipt was signed.
+  become allocatable merely because the receipt was signed. A handover receipt
+  embeds a sign-time snapshot of every partial receipt: the two groups'
+  attribution to the original pallet, their masses and conclusions, and whether
+  the witnessed split had already happened at signing. A split recorded after
+  departure therefore never rewrites the driver's departure credential.
 
 The immutable input values are `Cargo`, `Zone`, `MobileUnit`, `Operator` and
 `VehicleProfile`, exported alongside `Terminal`. Cargo positions and vehicle
@@ -88,6 +104,8 @@ are detached snapshots and cannot mutate terminal state.
 | `reopen_handover` | `visit_id, reason, at` |
 | `clear_bay` | `visit_id, witness, evidence, at` |
 | `depart` | `visit_id, at` |
+| `partial_accept` | `visit_id, item_id, good_id, good_mass_kg, quarantine_id, quarantine_mass_kg, evidence, at` (also accepts a `groups=[{id, mass_kg, outcome}]` list and the aliases `partial_receipt`, `partial_receive`, `record_partial`, `report_partial`, `accept_partial`, `partial_sign`, `partial_count`) |
+| `confirm_split` | `visit_id, item_id, witness, evidence, at` (also accepts the original or a group ID as `item_id`/`pallet_id` and the aliases `split_pallet`, `record_split`, `split_partial`, `witness_split`, `confirm_pallet_split`, `split_cargo`) |
 
 Before the first lift every manifest line must be physically scanned or recorded
 as a shortage. An unseen declared pallet cannot act as a counterweight. One
@@ -105,6 +123,26 @@ the bay has been cleared it cannot be reopened through the cargo service. The
 driver cannot be their own receiving or bay-clearance witness. These are recorded
 business identities, not a network authentication system.
 
+A damaged original pallet can be partially receipted through `partial_accept`
+after landing and before sign: the receiver reports one accepted group and one
+quarantined group with independent IDs and positive integer masses that sum to
+the original pallet mass, plus the on-site count evidence. The rejected 600/450
+report for a 1000 kg pallet changes nothing; the reconciled 600/400 report keeps
+the original pallet on its one shared placement and creates the
+`quality:<quarantine-group>` difference that the driver must acknowledge with the
+ordinary `acknowledge` call before `sign_handover` succeeds. The groups may sign
+while sharing the original bottom pallet (1000 kg, one space; the accepted group
+is not allocatable). A `confirm_split` with a distinct terminal witness then
+moves both groups onto separate pallet spaces in the same zone under the shared
+capacity ledger: it fails while an active lift claim reserves the last space,
+and can be retried after that lift lands or is returned. The same entry works
+before signing or after departure, so the single spare space can be assigned to
+the split (the accepted group becomes allocatable and the next 500 kg lift is
+refused for lack of space) or left to the next vehicle's real destination claim
+(the next lift succeeds and the 600 kg group stays unallocatable until a later
+witnessed split). There is no strategy parameter: the station's organization is
+just the order in which the same public commands are recorded.
+
 `visit_status`, `zone_status`, `handling_status` and `available_cargo` expose the
 work result. Available cargo must be landed, accepted and in an open zone. Vehicle
 reaction queries use physically scanned/retained freight; the full-manifest guard
@@ -120,4 +158,5 @@ Run `python -B -m dock_readiness demo` for a fictional unload with a damaged
 pallet: the vehicle completes its receipt and leaves, the pallet remains in the
 receiving zone, and allocatable cargo remains empty. Run `python -B -m unittest
 -v` for the original reservation tests and the freight acceptance, support-load,
-resource contention, storage, interruption, handover and replay tests.
+resource contention, storage, interruption, handover, replay and partial
+receipt/split tests.
